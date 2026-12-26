@@ -7,3 +7,6 @@
    - `OWNER_CHAT_ID` = আপনার টেলিগ্রাম ID
 4. Service-এ একটি Volume যোগ করুন (mount path: `/data`)। না করলে রিডিপ্লয়ে প্রজেক্ট মুছে যাবে।
 5. Deploy করে টেলিগ্রামে /start দিন। Replica ১টিই রাখুন।
+
+## Self-ping
+Service → Settings → Networking → Generate Domain (port 8080)। তারপর redeploy দিলে self-ping চালু হবে।

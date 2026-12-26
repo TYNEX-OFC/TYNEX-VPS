@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 import zipfile
 from datetime import datetime
@@ -36,8 +37,8 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 # Railway → Variables থেকে BOT_TOKEN ও OWNER_CHAT_ID দিন
 BOT_TOKEN = "9087168651:AAGmrDAQnF3MhHTATGGiLL6Efi9qP9ZtKLQ"
 OWNER_CHAT_ID = 5874173111
-MAX_UPLOAD_MB = 20          # টেলিগ্রাম বট এর বেশি সাইজের ফাইল নামাতে পারে না
-MAX_SEND_MB = 50            # বট থেকে ফাইল পাঠানোর সীমা
+MAX_UPLOAD_MB = 100          # টেলিগ্রাম বট এর বেশি সাইজের ফাইল নামাতে পারে না
+MAX_SEND_MB = 150            # বট থেকে ফাইল পাঠানোর সীমা
 MAX_LOG_MB = 5
 PAGE_SIZE = 10
 
@@ -61,8 +62,6 @@ RUNTIMES = {}
 INSTALLING = set()
 SHELL = {"cwd": str(ROOT), "busy": False}
 SHELL_TIMEOUT = 60
-MAX_CRASH = 5              # ১০ মিনিটে এর বেশি ক্র্যাশ হলে আর রিস্টার্ট হবে না
-CRASHES = {}
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
@@ -244,22 +243,6 @@ def _reader_loop(pid, fd, proc):
                 save_db()
         if pid in PROJECTS:
             write_log(pid, f"\n[{now()}] প্রসেস শেষ (exit={code})\n")
-    p = PROJECTS.get(pid)
-    if p and p.get("autorestart") and code != 0 and not (rt or {}).get("stopping") and rt and rt["process"] is proc:
-        recent = [t for t in CRASHES.get(pid, []) if time.time() - t < 600]
-        CRASHES[pid] = recent + [time.time()]
-        if len(recent) >= MAX_CRASH:
-            write_log(pid, "⚠️ বারবার ক্র্যাশ, অটো রিস্টার্ট থামানো হলো\n")
-            return
-        time.sleep(3)
-        with LOCK:
-            p = PROJECTS.get(pid)
-            if p and p.get("desired") and p.get("autorestart") and not is_running(pid):
-                p["restart_count"] += 1
-                try:
-                    start_project(pid)
-                except Exception as e:
-                    write_log(pid, f"অটো রিস্টার্ট ব্যর্থ: {e}\n")
 
 
 def start_project(pid):
@@ -287,7 +270,7 @@ def start_project(pid):
         finally:
             os.close(slave)
         RUNTIMES[pid] = {"process": proc, "fd": master, "started": time.time()}
-        PROJECTS[pid].update(status="RUNNING", desired=True)
+        PROJECTS[pid]["status"] = "RUNNING"
         save_db()
         threading.Thread(target=_reader_loop, args=(pid, master, proc), daemon=True).start()
         return True, f"চালু হয়েছে (PID {proc.pid})"
@@ -305,10 +288,7 @@ def signal_project(pid, sig):
     return True
 
 
-def stop_project(pid, force=False, keep=False):
-    if pid in PROJECTS and not keep:
-        PROJECTS[pid]["desired"] = False
-        save_db()
+def stop_project(pid, force=False):
     rt = RUNTIMES.get(pid)
     if not signal_project(pid, signal.SIGKILL if force else signal.SIGTERM):
         return False, "প্রজেক্টটি চলছে না"
@@ -426,9 +406,8 @@ FILE_KB = kb([B_GET, B_EDIT], [B_RENAME, B_RMFILE], [B_BACKFILES], NAV)
 
 
 def project_kb(pid):
-    state = "ON" if PROJECTS[pid].get("autorestart") else "OFF"
     return kb([B_START, B_STOP, B_RESTART], [B_FORCE, B_TERM, B_LOGS], [B_FILES, B_RES, B_REQ],
-              [B_MAIN, B_ZIP, B_DELETE], [B_LOGFILE, f"♻️ Aᴜᴛᴏ: {state}"], [B_LIST, B_HOME])
+              [B_MAIN, B_ZIP, B_DELETE], [B_LOGFILE], [B_LIST, B_HOME])
 
 
 def esc(value):
@@ -491,7 +470,6 @@ async def show_help(update, context):
               f"3️⃣ {B_START} চাপুন\n"
               f"4️⃣ সমস্যা হলে {B_LOGS} দেখুন\n\n"
               f"💻 <b>শেল:</b> যেকোনো লিনাক্স কমান্ড চালান ({SHELL_TIMEOUT} সেকেন্ড সীমা)\n"
-              f"♻️ <b>অটো রিস্টার্ট:</b> প্রজেক্ট মেনু থেকে চালু করুন\n"
               f"📤 ফাইল সীমা {MAX_UPLOAD_MB} MB  •  /menu দিলে হোম", HOME_KB)
 
 
@@ -611,8 +589,7 @@ async def show_project(update, context, pid):
     if active:
         rows += [f"▸ PID      : {RUNTIMES[pid]['process'].pid if pid in RUNTIMES else '-'}",
                  f"▸ Uᴘᴛɪᴍᴇ   : {duration(up)}", f"▸ CPU      : {cpu:.1f}%", f"▸ Mᴇᴍᴏʀʏ   : {ram:.1f} MB"]
-    rows += [f"▸ Dɪsᴋ     : {disk:.2f} MB", f"▸ Rᴇsᴛᴀʀᴛs : {p['restart_count']}",
-             f"▸ Aᴜᴛᴏ     : {'ON' if p.get('autorestart') else 'OFF'}"]
+    rows += [f"▸ Dɪsᴋ     : {disk:.2f} MB", f"▸ Rᴇsᴛᴀʀᴛs : {p['restart_count']}"]
     await say(update, panel(f"{esc(p['name'])} #{pid}", rows), project_kb(pid))
 
 
@@ -1107,13 +1084,6 @@ async def route(update, context, raw):
         return await show_files(update, context, pid)
     if text == B_REQ:
         return await start_install(update, context, pid)
-    if text.startswith("♻️"):
-        p = PROJECTS[pid]
-        p["autorestart"] = not p.get("autorestart")
-        p["desired"] = is_running(pid)
-        CRASHES.pop(pid, None)
-        save_db()
-        return await say(update, f"♻️ অটো রিস্টার্ট {'চালু' if p['autorestart'] else 'বন্ধ'} হয়েছে", project_kb(pid))
     if text == B_MAIN:
         return await ask(update, context, "main",
                          f"বর্তমান: <code>{esc(PROJECTS[pid]['main_file'])}</code>\nনতুন .py ফাইলের path দিন।")
@@ -1213,12 +1183,6 @@ async def post_init(app):
         ("menu", "হোম মেনু"), ("projects", "আমার প্রজেক্ট"),
         ("status", "সার্ভার"), ("shell", "লিনাক্স শেল"), ("help", "সাহায্য")])
     me = await app.bot.get_me()
-    for pid, p in list(PROJECTS.items()):
-        if p.get("desired"):               # রিডিপ্লয়ের আগে যা চলছিল
-            try:
-                start_project(pid)
-            except Exception as e:
-                print(f"⚠️ #{pid} অটো স্টার্ট ব্যর্থ: {e}", flush=True)
     try:
         await app.bot.set_my_name("TYNEX VPS")
     except Exception as e:
@@ -1229,7 +1193,7 @@ async def post_init(app):
 async def post_shutdown(app):
     await stop_live()
     for pid in list(RUNTIMES):
-        stop_project(pid, keep=True)
+        stop_project(pid)
 
 
 def build_app():
@@ -1265,6 +1229,29 @@ def start_health_server():
     print(f"✅ Health endpoint: port {port}", flush=True)
 
 
+def keepalive_url():
+    url = os.getenv("KEEPALIVE_URL") or os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+    url = url.strip().rstrip("/")
+    if url and "://" not in url:
+        url = "https://" + url
+    return url
+
+
+def keepalive_loop():
+    """নিজেকে ৩-৭ মিনিট পরপর ping করে। এতে কিছুই রিস্টার্ট হয় না।"""
+    url = keepalive_url()
+    if not url:
+        print("ℹ️ Self-ping বন্ধ: Railway-তে domain তৈরি করলে চালু হবে", flush=True)
+        return
+    print(f"✅ Self-ping চালু: {url}/health", flush=True)
+    while True:
+        time.sleep(random.randint(180, 420))
+        try:
+            urllib.request.urlopen(url + "/health", timeout=30).close()
+        except Exception as e:
+            print(f"[PING {now()}] ব্যর্থ: {e}", flush=True)
+
+
 load_db()
 
 if __name__ == "__main__":
@@ -1274,4 +1261,5 @@ if __name__ == "__main__":
         start_health_server()
     except OSError as e:
         print(f"⚠️ Health server চালু হয়নি: {e}", flush=True)
+    threading.Thread(target=keepalive_loop, daemon=True).start()
     build_app().run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
